@@ -34,6 +34,7 @@ class Connection {
   public $compression= null;
   public $server= null;
   public $lastUsed= null;
+  public $roundTripTime= null;
 
   /**
    * Creates a new connection
@@ -117,7 +118,7 @@ class Connection {
 
     try {
       $this->packet= $options['packetStart'] ?? 0;
-      $this->server= $this->hello($params);
+      $this->hello($params);
       $this->compression= Compression::negotiate($this->server['compression'] ?? [], $options['params'] ?? []);
     } catch (ProtocolException $e) {
       throw new ConnectException('Server handshake failed @ '.$this->address(), $e);
@@ -158,6 +159,7 @@ class Connection {
     // Try both `hello` and `isMaster` - the latter is for Azure CosmosDB compatibility, see
     // https://feedback.azure.com/d365community/idea/c7b19748-9276-ef11-a4e6-000d3a059eeb
     foreach (['hello', 'isMaster'] as $variant) {
+      $start= hrtime(true);
       $reply= $this->send(
         self::OP_QUERY,
         "\x00\x00\x00\x00admin.\$cmd\x00\x00\x00\x00\x00\x01\x00\x00\x00",
@@ -167,10 +169,11 @@ class Connection {
 
       // See https://github.com/mongodb/specifications/blob/master/source/server-discovery-and-monitoring/server-discovery-and-monitoring.md#type
       if ($document['ok'] ?? false) {
+        $this->roundTripTime= (hrtime(true) - $start) / 1000000;
         if (isset($document['isreplicaset'])) {
           $kind= self::RSGhost;
         } else if ('' !== ($document['setName'] ?? '')) {
-          if ($document['isWritablePrimary'] ?? null) {
+          if ($document['isWritablePrimary'] ?? $document['ismaster'] ?? false) {
             $kind= self::RSPrimary;
           } else if ($document['hidden'] ?? null) {
             $kind= self::RSMember;
@@ -185,7 +188,7 @@ class Connection {
           $kind= self::Mongos;
         }
 
-        return ['$kind' => $kind ?? self::Standalone] + $document;
+        return $this->server= ['$kind' => $kind ?? self::Standalone] + $document;
       }
     }
 

@@ -14,28 +14,30 @@ class Commands {
   private $conn, $proto, $rp, $retry;
 
   /**
-   * Creates an instance using a protocol and connection instance.
+   * Selects a connection lazily so the first operation can supply its read preference.
    *
    * @param  com.mongodb.io.Protocol $proto
-   * @param  [:var] $rp
+   * @param  ?[:var] $rp
    * @param  bool $retry
    */
   private function __construct($proto, $rp, $retry= true) {
-    $this->conn= $proto->establish($proto->candidates($rp), 'commands with '.$rp['mode']);
     $this->proto= $proto;
     $this->rp= $rp;
     $this->retry= $retry;
   }
 
   /** @return com.mongodb.io.Connection */
-  public function connection() { return $this->conn; }
+  public function connection() {
+    $rp= $this->rp ?? $this->proto->readPreference;
+    return $this->conn??= $this->proto->establish($this->proto->candidates($rp), 'commands with '.$rp['mode'], $rp);
+  }
 
   /** Creates an instance for reading */
   public static function reading(Protocol $proto): self {
     $proto->nodes || $proto->connect();
     return new self(
       $proto,
-      $proto->readPreference,
+      null,
       'true' === ($proto->options()['params']['retryReads'] ?? 'true')
     );
   }
@@ -78,16 +80,26 @@ class Commands {
       $sections+= $option->send($this->proto);
     }
 
-    // Only retry the very first command once in this sequence!
+    // Apply operation-level preferences before pinning a cursor to its server.
     $rp= $sections['$readPreference'] ?? $this->proto->readPreference;
+    if (null === $this->rp) {
+      $this->rp= $rp;
+      if ($rp !== $this->proto->readPreference) $this->conn= null;
+    } else if (isset($this->rp['tags']) || isset($rp['tags'])) {
+      // Keep the cursor's tags on getMore and leave writes on primary.
+      $rp= $this->rp;
+    }
+    unset($sections['$readPreference']);
+
+    // Only retry the very first command once in this sequence!
     try {
-      retry: $r= $this->conn->send(Connection::OP_MSG, "\x00\x00\x00\x00\x00", $sections, $rp);
+      retry: $r= $this->connection()->send(Connection::OP_MSG, "\x00\x00\x00\x00\x00", $sections, $rp);
       if (1 === (int)$r['body']['ok']) return $r;
 
       // Retry "NotWritablePrimary" errors, replacing the connection
       if ($this->retry && isset(Error::NOT_PRIMARY[$r['body']['code']])) {
         $this->proto->useCluster($this->conn->hello());
-        $this->conn= $this->proto->establish($this->proto->candidates($this->rp), 'commands with '.$this->rp['mode']);
+        $this->conn= null;
         $this->retry= false;
         goto retry;
       }
@@ -96,7 +108,7 @@ class Commands {
     } catch (ProtocolException $e) {
       if ($this->retry) {
         $this->conn->close();
-        $this->conn= $this->proto->establish($this->proto->candidates($this->rp), 'commands with '.$this->rp['mode']);
+        $this->conn= null;
         $this->retry= false;
         goto retry;
       }

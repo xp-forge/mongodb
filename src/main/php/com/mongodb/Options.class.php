@@ -1,5 +1,7 @@
 <?php namespace com\mongodb;
 
+use lang\IllegalArgumentException;
+
 /** @test com.mongodb.unittest.OptionsTest */
 class Options {
   protected $pairs;
@@ -9,14 +11,36 @@ class Options {
     $this->pairs= $pairs;
   }
 
+  /** Build the read preference document for both connections and operations. */
+  public static function preference($mode, array $tags= []) {
+    $preference= ['mode' => $mode];
+    foreach ($tags as $set) {
+      if (!is_array($set)) throw new IllegalArgumentException('Expected a tag set');
+      if ('primary' === $mode) {
+        if ($set) throw new IllegalArgumentException('Cannot use tags with primary');
+        continue;
+      }
+
+      foreach ($set as $name => $value) {
+        if (!is_string($name) || '' === $name || !is_string($value)) {
+          throw new IllegalArgumentException('Expected string tag names and values');
+        }
+      }
+      // The empty fallback is a BSON document.
+      $preference['tags'][]= $set ?: (object)[];
+    }
+    return $preference;
+  }
+
   /**
    * Sets read preference
    *
    * @param  string $mode
+   * @param  [:string][] $tags Ordered tag sets
    * @return self
    */
-  public function readPreference($mode) {
-    $this->pairs['$readPreference']= ['mode' => $mode];
+  public function readPreference($mode, array $tags= []) {
+    $this->pairs['$readPreference']= self::preference($mode, $tags);
     return $this;
   }
 

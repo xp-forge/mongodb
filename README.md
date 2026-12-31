@@ -200,6 +200,31 @@ $c= new MongoConnection('mongodb+srv://server.example.com');
 $c->connect();
 ```
 
+Read preference tags
+--------------------
+Repeat `readPreferenceTags` in the connection string to try tag sets in order.
+For example, prefer a secondary in rack 1 of the New York data center, then
+any secondary there, then any secondary at all.
+
+```php
+use com\mongodb\{MongoConnection, Options};
+
+$c= new MongoConnection(
+  'mongodb://a.example.com,b.example.com,c.example.com?readPreference=secondary'.
+  '&readPreferenceTags=dc:ny,rack:1&readPreferenceTags=dc:ny&readPreferenceTags='
+);
+
+// Override the connection's preference for a single read
+$options= (new Options())->readPreference('nearest', [['dc' => 'ny'], []]);
+$cursor= $c->collection('test.products')->find([], $options);
+```
+
+Every tag in a set must match. An empty set matches any eligible member.
+With tagged `nearest`, the primary and secondaries compete on the round-trip
+time of their last successful handshake within the first matching set.
+`primaryPreferred` and `secondaryPreferred` only filter secondaries.
+Do not combine `primary` with a non-empty tag set.
+
 Sessions
 --------
 Using a causally consistent session, an application can read its own writes and is guaranteed monotonic reads, even when reading from replica set secondaries.

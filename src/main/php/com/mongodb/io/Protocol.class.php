@@ -1,6 +1,6 @@
 <?php namespace com\mongodb\io;
 
-use com\mongodb\{Authentication, NoSuitableCandidate, CannotConnect, Error};
+use com\mongodb\{Authentication, NoSuitableCandidate, CannotConnect, Error, Options};
 use io\OperationFailed;
 use lang\{IllegalStateException, IllegalArgumentException, Throwable};
 use peer\{ConnectException, Socket, SocketException, ProtocolException};
@@ -14,6 +14,7 @@ use util\Objects;
  */
 class Protocol {
   private $options;
+  private $direct= null;
   protected $auth= null;
   protected $conn= [];
   public $nodes= null;
@@ -81,7 +82,8 @@ class Protocol {
       }
 
       if ('' !== $p) {
-        parse_str($p, $params);
+        // Keep repeated tag sets in order, including a trailing empty set.
+        parse_str(preg_replace('/(^|&)readPreferenceTags=/i', '$1readPreferenceTags[]=', $p), $params);
         $this->options['params']+= $params;
       }
     } else {
@@ -91,7 +93,19 @@ class Protocol {
       ));
     }
 
-    $this->readPreference= ['mode' => $this->options['params']['readPreference'] ?? 'primary'];
+    $tags= [];
+    foreach ((array)($this->options['params']['readPreferenceTags'] ?? []) as $value) {
+      $set= [];
+      if ('' !== $value) {
+        foreach (explode(',', $value) as $pair) {
+          $pos= strpos($pair, ':');
+          if (false === $pos || 0 === $pos) throw new IllegalArgumentException('Expected name:value in readPreferenceTags');
+          $set[substr($pair, 0, $pos)]= substr($pair, $pos + 1);
+        }
+      }
+      $tags[]= $set;
+    }
+    $this->readPreference= Options::preference($this->options['params']['readPreference'] ?? 'primary', $tags);
 
     // Check if an authentication mechanism was explicitely selected
     if ($mechanism= $this->options['params']['authMechanism'] ?? null) {
@@ -118,7 +132,13 @@ class Protocol {
     $query= $p ? '&authSource='.$p : '';
 
     foreach ($this->options['params'] as $key => $value) {
-      $query.= '&'.$key.'='.$value;
+      if ('readPreferenceTags' === $key) {
+        foreach ((array)$value as $set) {
+          $query.= '&'.$key.'='.strtr(rawurlencode($set), ['%3A' => ':', '%2C' => ',']);
+        }
+      } else {
+        $query.= '&'.$key.'='.$value;
+      }
     }
     $query && $uri.= '?'.substr($query, 1);
 
@@ -146,14 +166,19 @@ class Protocol {
    * @throws lang.IllegalArgumentException
    */
   public function candidates($rp) {
+    if (null !== $this->direct && in_array($rp['mode'], ['primary', 'secondary', 'primaryPreferred', 'secondaryPreferred', 'nearest'], true)) {
+      return $this->direct;
+    }
+
+    $primary= (array)$this->nodes['primary'];
     if ('primary' === $rp['mode']) {
-      return [$this->nodes['primary']];
+      return $primary;
     } else if ('secondary' === $rp['mode']) {
       return $this->nodes['secondary'];
     } else if ('primaryPreferred' === $rp['mode']) {
-      return array_merge([$this->nodes['primary']], $this->nodes['secondary']);
+      return array_merge($primary, $this->nodes['secondary']);
     } else if ('secondaryPreferred' === $rp['mode']) {
-      return array_merge($this->nodes['secondary'], [$this->nodes['primary']]);
+      return array_merge($this->nodes['secondary'], $primary);
     } else if ('nearest' === $rp['mode']) {  // Prefer to stay on already open connections
       $connected= null;
       foreach ($this->conn as $id => $conn) {
@@ -163,7 +188,7 @@ class Protocol {
       }
       return array_unique(array_merge(
         (array)$connected,
-        [$this->nodes['primary']],
+        $primary,
         $this->nodes['secondary']
       ));
     }
@@ -175,15 +200,49 @@ class Protocol {
    * Refresh view of cluster with provided information by server
    *
    * @param  [:var] $server
+   * @param  ?string $address
    * @return void
    */
-  public function useCluster($server) {
-    $primary= $server['primary'] ?? key($this->conn);
+  public function useCluster($server, $address= null) {
+    $kind= $server['$kind'] ?? null;
+    $me= $server['me'] ?? $address ?? $this->nodes['primary'] ?? key($this->conn);
+    // Remember routing across disconnects. Mongos applies the tags itself.
+    if (Connection::Mongos === $kind || Connection::Standalone === $kind) {
+      $this->direct= Connection::Mongos === $kind ? array_keys([$me => true] + $this->conn) : [$me];
+      $this->nodes= ['primary' => $me, 'secondary' => []];
+      return;
+    }
+
+    $this->direct= null;
+    $primary= $server['primary'] ?? (Connection::RSPrimary === $kind ? $me : null);
     $this->nodes= ['primary' => $primary, 'secondary' => []];
-    foreach ($server['hosts'] ?? [] as $host) {
+    foreach ($server['hosts'] ?? (Connection::RSSecondary === $kind ? [$me] : []) as $host) {
       if ($primary !== $host) $this->nodes['secondary'][]= $host;
     }
     shuffle($this->nodes['secondary']);
+  }
+
+  /** Rank a member by the first tag set it satisfies, after its hello reply. */
+  private function rank($conn, $rp) {
+    $server= $conn->server;
+    $kind= $server['$kind'];
+    if (Connection::RSPrimary !== $kind && Connection::RSSecondary !== $kind) return null;
+
+    // Another member may have reported a new primary since this connection opened.
+    if (($server['me'] ?? $conn->address()) === $this->nodes['primary']) {
+      if ('primaryPreferred' === $rp['mode']) return 0;
+      if ('secondaryPreferred' === $rp['mode']) return sizeof($rp['tags']);
+      if ('nearest' !== $rp['mode']) return null;
+    }
+
+    $tags= (array)($server['tags'] ?? []);
+    foreach ($rp['tags'] as $i => $set) {
+      foreach ($set as $key => $value) {
+        if (($tags[$key] ?? null) !== $value) continue 2;
+      }
+      return $i;
+    }
+    return null;
   }
 
   /**
@@ -191,13 +250,18 @@ class Protocol {
    *
    * @param  string[] $candidates
    * @param  string $intent
+   * @param  [:var] $rp
    * @return com.mongodb.io.Connection
    * @throws com.mongodb.NoSuitableCandidate
    */
-  public function establish($candidates, $intent) {
+  public function establish($candidates, $intent, $rp= []) {
     $time= time();
     $cause= null;
+    $best= null;
+    $priority= PHP_INT_MAX;
     foreach ($candidates as $candidate) {
+      // A hello response can list members outside the configured connections.
+      if (!isset($this->conn[$candidate])) continue;
       try {
         $conn= $this->conn[$candidate];
 
@@ -209,7 +273,7 @@ class Protocol {
             unset($this->conn[$candidate]);
             $this->conn[$me]= $conn;
           }
-          $this->useCluster($conn->server);
+          $this->useCluster($conn->server, $me);
         } else if ($time - $conn->lastUsed >= $this->socketCheckInterval) {
           try {
             $conn->timeout(1)->send(Connection::OP_MSG, "\x00\x00\x00\x00\x00", ['ping' => 1, '$db' => 'admin']);
@@ -222,13 +286,24 @@ class Protocol {
           $conn->timeout(($this->options['params']['socketTimeoutMS'] ?? Connection::READ_TIMEOUT) / 1000);
         }
 
-        return $conn;
+        if (empty($rp['tags']) || null !== $this->direct) return $conn;
+        $rank= $this->rank($conn, $rp);
+        if (null === $rank) continue;
+        $nearest= 'nearest' === $rp['mode'];
+        if (0 === $rank && !$nearest) return $conn;
+
+        // Prefer the earliest matching tag set. Only compare RTT within that set.
+        if ($rank < $priority || ($nearest && $rank === $priority && $conn->roundTripTime < $best->roundTripTime)) {
+          $best= $conn;
+          $priority= $rank;
+        }
       } catch (SocketException $e) {
         $conn->close();
         $cause ? $cause->setCause($e) : $cause= $e;
       }
     }
 
+    if (null !== $best) return $best;
     throw new NoSuitableCandidate($intent, $candidates, $cause);
   }
 
@@ -248,9 +323,10 @@ class Protocol {
     }
 
     $rp= $sections['$readPreference'] ?? $this->readPreference;
+    unset($sections['$readPreference']);
     $retry= 'true' === ($this->options['params']['retryReads'] ?? 'true');
     try {
-      retry: $conn= $this->establish($this->candidates($rp), 'reading with '.$rp['mode']);
+      retry: $conn= $this->establish($this->candidates($rp), 'reading with '.$rp['mode'], $rp);
       $r= $conn->send(Connection::OP_MSG, "\x00\x00\x00\x00\x00", $sections, $rp);
       if (1 === (int)$r['body']['ok']) return $r;
     } catch (ProtocolException $e) {
@@ -280,9 +356,11 @@ class Protocol {
     }
 
     $rp= $sections['$readPreference'] ?? $this->readPreference;
+    if (isset($rp['tags'])) $rp= ['mode' => 'primary'];
+    unset($sections['$readPreference']);
     $retry= 'true' === ($this->options['params']['retryWrites'] ?? 'true');
     try {
-      retry: $conn= $this->establish([$this->nodes['primary']], 'writing');
+      retry: $conn= $this->establish((array)$this->nodes['primary'], 'writing');
       $r= $conn->send(Connection::OP_MSG, "\x00\x00\x00\x00\x00", $sections, $rp);
       if (1 === (int)$r['body']['ok']) return $r;
 
@@ -311,5 +389,6 @@ class Protocol {
       $conn->close();
     }
     $this->nodes= null;
+    $this->direct= null;
   }
 }
